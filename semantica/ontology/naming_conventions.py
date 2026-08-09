@@ -360,10 +360,31 @@ class NamingConventions:
 
     def _to_pascal_case(self, name: str) -> str:
         """Convert to PascalCase."""
-        words = re.findall(r"[a-zA-Z0-9]+", name)
-        if not words:
+        # Preserve existing word boundaries in camel/PascalCase identifiers.
+        # ``str.capitalize`` on a whole identifier turns ProductionOrder into
+        # Productionorder, which loses semantic structure and breaks stable
+        # ontology names discovered from typed enterprise records.
+        chunks = re.findall(r"[A-Za-z0-9]+", name)
+        if not chunks:
             return "Entity"
-        return "".join(word.capitalize() for word in words)
+
+        explicit_boundaries = len(chunks) > 1
+        words = []
+        for chunk in chunks:
+            split = re.findall(
+                r"[A-Z]+(?=[A-Z][a-z]|\d|\b)|[A-Z]?[a-z]+|\d+",
+                chunk,
+            )
+            words.extend(split or [chunk])
+
+        def normalize(word: str) -> str:
+            if word.isupper():
+                # Explicitly separated SCREAMING_SNAKE tokens are words, while
+                # a compact prefix such as XMLParser is an acronym boundary.
+                return word.capitalize() if explicit_boundaries else word
+            return word[:1].upper() + word[1:]
+
+        return "".join(normalize(word) for word in words)
 
     def _to_camel_case(self, name: str) -> str:
         """Convert to camelCase."""

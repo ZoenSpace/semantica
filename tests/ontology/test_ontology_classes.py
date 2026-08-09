@@ -73,6 +73,12 @@ class TestOntologyClasses(unittest.TestCase):
             is_valid, suggestion = nc.validate_class_name("Person")
             self.assertTrue(is_valid)
 
+    def test_normalize_class_name_preserves_pascal_case_boundaries(self):
+        nc = NamingConventions()
+        self.assertEqual(nc.normalize_class_name("ProductionOrder"), "ProductionOrder")
+        self.assertEqual(nc.normalize_class_name("production_order"), "ProductionOrder")
+        self.assertEqual(nc.normalize_class_name("XMLParser"), "XMLParser")
+
     def test_infer_classes_empty(self):
         ci = ClassInferrer()
         classes = ci.infer_classes([])
