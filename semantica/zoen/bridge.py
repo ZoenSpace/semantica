@@ -316,7 +316,7 @@ class ZoenBridge:
             if candidate_key in seen_link_candidates:
                 continue
             seen_link_candidates.add(candidate_key)
-            resource_id = _candidate_uuid(organization_id, namespace, "LinkTypeDefinition", api_name, source_type, target_type)
+            resource_id = _candidate_uuid(organization_id, namespace, "LinkTypeDefinition", api_name)
             definition = {
                 "header": {
                     "id": resource_id,
