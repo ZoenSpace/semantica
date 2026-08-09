@@ -84,10 +84,12 @@ def _primitive_from_range(value: Optional[str]) -> str:
 def _record_evidence(entity: Mapping[str, Any], index: int) -> Dict[str, str]:
     source_ref = str(entity.get(f"{_PRIVATE_PREFIX}source_ref") or f"record:{index}")
     source_kind = str(entity.get(f"{_PRIVATE_PREFIX}source_kind") or "record")
-    digest = entity.get(f"{_PRIVATE_PREFIX}content_digest")
-    if not digest:
-        visible = {k: v for k, v in entity.items() if not k.startswith(_PRIVATE_PREFIX)}
-        digest = canonical_sha256(visible)
+    visible = {k: v for k, v in entity.items() if not k.startswith(_PRIVATE_PREFIX)}
+    computed_digest = canonical_sha256(visible)
+    supplied_digest = entity.get(f"{_PRIVATE_PREFIX}content_digest")
+    if supplied_digest is not None and str(supplied_digest) != computed_digest:
+        raise ValueError(f"evidence content digest mismatch for {source_ref}")
+    digest = computed_digest
     evidence_id = str(entity.get(f"{_PRIVATE_PREFIX}evidence_id") or f"evidence:{digest[:24]}")
     excerpt = str(entity.get(f"{_PRIVATE_PREFIX}excerpt") or entity.get("text") or entity.get("name") or entity.get("id") or "")
     return {
@@ -163,17 +165,28 @@ class ZoenBridge:
 
         evidence_by_id: Dict[str, Dict[str, str]] = {}
         evidence_by_type: Dict[str, List[str]] = {}
+        evidence_by_entity_id: Dict[str, str] = {}
         coverage: Dict[tuple[str, str], Dict[str, str]] = {}
         for index, entity in enumerate(entities):
             evidence = _record_evidence(entity, index)
-            evidence_by_id[evidence["id"]] = {
+            normalized_evidence = {
                 "id": evidence["id"],
                 "sourceRef": evidence["sourceRef"],
                 "contentDigest": evidence["contentDigest"],
                 **({"excerpt": evidence["excerpt"]} if evidence["excerpt"] else {}),
             }
+            prior = evidence_by_id.get(evidence["id"])
+            if prior is not None and prior != normalized_evidence:
+                raise ValueError(f"duplicate evidence id with different content: {evidence['id']}")
+            evidence_by_id[evidence["id"]] = normalized_evidence
             entity_type = str(entity.get("type") or entity.get("entity_type") or "Entity")
             evidence_by_type.setdefault(entity_type, []).append(evidence["id"])
+            entity_id = str(entity.get("id") or "")
+            if entity_id:
+                prior_ref = evidence_by_entity_id.get(entity_id)
+                if prior_ref is not None and prior_ref != evidence["id"]:
+                    raise ValueError(f"duplicate entity id with different evidence: {entity_id}")
+                evidence_by_entity_id[entity_id] = evidence["id"]
             coverage[(evidence["sourceRef"], evidence["contentDigest"])] = {
                 "sourceRef": evidence["sourceRef"],
                 "sourceKind": evidence["sourceKind"],
@@ -283,16 +296,18 @@ class ZoenBridge:
             if source_object is None or target_object is None:
                 continue
             evidence_ref = str(relationship.get("evidence_ref") or relationship.get("evidenceRef") or "")
+            source_id = str(relationship.get("source") or "")
+            target_id = str(relationship.get("target") or "")
+            endpoint_evidence = {
+                ref
+                for ref in (evidence_by_entity_id.get(source_id), evidence_by_entity_id.get(target_id))
+                if ref
+            }
             if not evidence_ref:
-                source_id = str(relationship.get("source") or "")
-                target_id = str(relationship.get("target") or "")
-                source_ref_candidates = [
-                    _record_evidence(entity, entity_index)["id"]
-                    for entity_index, entity in enumerate(entities)
-                    if str(entity.get("id") or "") in {source_id, target_id}
-                ]
-                evidence_refs = sorted(set(source_ref_candidates))
+                evidence_refs = sorted(endpoint_evidence)
             else:
+                if evidence_ref not in endpoint_evidence:
+                    raise ValueError(f"relationship evidence {evidence_ref} is not tied to its endpoints")
                 evidence_refs = [evidence_ref]
             if not evidence_refs or any(ref not in evidence_by_id for ref in evidence_refs):
                 continue
@@ -379,22 +394,56 @@ class ZoenBridge:
             },
         }
 
-    def ground_active_ontology(self, graph: ContextGraph, projection: Mapping[str, Any]) -> int:
-        """Ground a governed Active Ontology projection into Semantica context."""
+    def ground_active_ontology(
+        self,
+        graph: ContextGraph,
+        projection: Mapping[str, Any],
+        *,
+        expected_organization_id: str,
+        expected_revision_digest: str,
+        expected_projection_digest: str,
+    ) -> int:
+        """Ground a projection only after matching trusted Zoen expectations.
+
+        ``projectionDigest`` is an integrity checksum, not a signature. The
+        expected organization/revision/projection digest must therefore come
+        from the authenticated Zoen product boundary, not from Semantica data.
+        """
         if projection.get("contract") != ACTIVE_ONTOLOGY_PROJECTION_V1:
             raise ValueError("unsupported active ontology projection contract")
+        organization_id = str(projection.get("organizationId") or "")
         revision = str(projection.get("revisionDigest") or "")
-        if not re.fullmatch(r"[0-9a-f]{64}", revision):
+        projection_digest = str(projection.get("projectionDigest") or "")
+        if organization_id != expected_organization_id:
+            raise ValueError("active ontology projection organization mismatch")
+        if revision != expected_revision_digest or not re.fullmatch(r"[0-9a-f]{64}", revision):
             raise ValueError("active ontology projection revisionDigest is invalid")
+        if projection_digest != expected_projection_digest or not re.fullmatch(r"[0-9a-f]{64}", projection_digest):
+            raise ValueError("active ontology projection trusted digest mismatch")
+        computed_projection_digest = canonical_sha256(
+            {
+                "compilerVersion": projection.get("compilerVersion"),
+                "contract": projection.get("contract"),
+                "organizationId": organization_id,
+                "resources": projection.get("resources") or [],
+                "revisionDigest": revision,
+            }
+        )
+        if computed_projection_digest != projection_digest:
+            raise ValueError("active ontology projection content digest mismatch")
         count = 0
         for resource in projection.get("resources") or []:
-            node_id = f"zoen:ontology:{resource['id']}@{resource['version']}"
+            required = ("id", "kind", "namespace", "apiName", "displayName", "version", "status", "origin")
+            if not isinstance(resource, Mapping) or any(not str(resource.get(key) or "") for key in required):
+                raise ValueError("active ontology projection contains malformed resource")
+            node_id = f"zoen:ontology:{revision}:{resource['id']}@{resource['version']}"
             content = f"{resource['kind']} {resource['namespace']}/{resource['apiName']}: {resource['displayName']}"
             if graph.add_node(
                 node_id,
                 "governed_ontology",
                 content,
                 source_kind="zoen-active-ontology",
+                zoen_organization_id=organization_id,
                 zoen_revision_digest=revision,
                 zoen_resource_id=resource["id"],
                 zoen_resource_kind=resource["kind"],
@@ -444,6 +493,11 @@ class ZoenBridge:
         for row in rows:
             node_id = str(row.metadata.get("node_id") or "")
             node_type = str(row.metadata.get("node_type") or "")
+            if node_type == "governed_ontology" and (
+                str(row.metadata.get("zoen_organization_id") or "") != organization_id
+                or str(row.metadata.get("zoen_revision_digest") or "") != revision
+            ):
+                continue
             source_ref = str(row.source or "")
             source_kind = str(row.metadata.get("source_kind") or row.metadata.get("sourceKind") or "graph")
             key = (node_id, source_ref)
@@ -457,6 +511,7 @@ class ZoenBridge:
                     "nodeId": node_id,
                     "nodeType": node_type,
                     "content": str(row.content),
+                    "contentDigest": hashlib.sha256(str(row.content).encode("utf-8")).hexdigest(),
                 }
             )
         evidence.sort(key=lambda item: (item["nodeId"], item["sourceRef"], item["content"]))
